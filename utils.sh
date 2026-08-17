@@ -65,12 +65,18 @@ java() {
 	fi
 }
 
+is_gl_src() { [[ "$1" == gitlab.com/* ]]; }
+gl_proj() { echo "${1#gitlab.com/}"; }
+src_owner() {
+	if is_gl_src "$1"; then cut -d/ -f2 <<<"$1"; else cut -d/ -f1 <<<"$1"; fi
+}
+
 get_prebuilts() {
 	local cli_src=$1 cli_ver=$2 patches_src=$3 patches_ver=$4
 	pr "Getting prebuilts (${patches_src%/*})" >&2
 	local cl_dir=${patches_src%/*}
 	cl_dir=${TEMP_DIR}/${cl_dir,,}-rv
-	[ -d "$cl_dir" ] || mkdir "$cl_dir"
+	mkdir -p "$cl_dir"
 
 	for src_ver in "Patches $patches_src $patches_ver" "CLI $cli_src $cli_ver"; do
 		set -- $src_ver
@@ -78,19 +84,31 @@ get_prebuilts() {
 
 		local dir=${src%/*}
 		dir=${TEMP_DIR}/${dir,,}-rv
-		[ -d "$dir" ] || mkdir "$dir"
+		mkdir -p "$dir"
 
-		local rv_rel="https://api.github.com/repos/${src}/releases" name_ver
+		local rv_rel name_ver gl=false
+		if is_gl_src "$src"; then
+			gl=true
+			local proj
+			proj=$(gl_proj "$src")
+			rv_rel="https://gitlab.com/api/v4/projects/${proj//\//%2F}/releases"
+		else
+			rv_rel="https://api.github.com/repos/${src}/releases"
+		fi
 		if [ "$ver" = "dev" ]; then
 			local resp
-			resp=$(gh_req "$rv_rel" -) || return 1
+			if [ "$gl" = true ]; then
+				resp=$(req "${rv_rel}?per_page=100" -) || return 1
+			else
+				resp=$(gh_req "$rv_rel" -) || return 1
+			fi
 			ver=$(jq -e -r '.[] | .tag_name' <<<"$resp" | get_highest_ver) || return 1
 		fi
 		if [ "$ver" = "latest" ]; then
-			rv_rel+="/latest"
+			if [ "$gl" = true ]; then rv_rel+="/permalink/latest"; else rv_rel+="/latest"; fi
 			name_ver="*"
 		else
-			rv_rel+="/tags/${ver}"
+			if [ "$gl" = true ]; then rv_rel+="/${ver}"; else rv_rel+="/tags/${ver}"; fi
 			name_ver="$ver"
 		fi
 
@@ -111,11 +129,26 @@ get_prebuilts() {
 		fi
 		if [ -z "$file" ]; then
 			local resp asset name
-			resp=$(gh_req "$rv_rel" -) || return 1
+			if [ "$gl" = true ]; then
+				resp=$(req "$rv_rel" -) || return 1
+			else
+				resp=$(gh_req "$rv_rel" -) || return 1
+			fi
 			tag_name=$(jq -r '.tag_name' <<<"$resp") || return 1
-			matches=$(jq -e '.assets | map(select(.name | (endswith("asc") or endswith("json")) | not))' <<<"$resp") || return 1
+			if [ "$gl" = true ]; then
+				matches=$(jq -e '.assets.links | map(select(.name | (endswith("asc") or endswith("json")) | not))' <<<"$resp") || return 1
+			else
+				matches=$(jq -e '.assets | map(select(.name | (endswith("asc") or endswith("json")) | not))' <<<"$resp") || return 1
+			fi
 			if [ "$(jq 'length' <<<"$matches")" -gt 1 ]; then
-				local matches_new
+				local matches_new kw
+				if [ "$gl" = true ]; then
+					if [ "$tag" = "Patches" ]; then kw="patches"; else kw="cli"; fi
+					matches_new=$(jq -e -r --arg kw "$kw" 'map(select(.name | contains($kw)))' <<<"$matches")
+					if [ "$(jq 'length' <<<"$matches_new")" -gt 0 ]; then
+						matches=$matches_new
+					fi
+				fi
 				matches_new=$(jq -e -r 'map(select(.name | contains("-dev") | not))' <<<"$matches")
 				if [ "$(jq 'length' <<<"$matches_new")" -eq 1 ]; then
 					matches=$matches_new
@@ -128,11 +161,18 @@ get_prebuilts() {
 				wpr "More than 1 asset was found for this release. Falling back to the first one found..."
 			fi
 			asset=$(jq -r ".[0]" <<<"$matches")
-			url=$(jq -r .url <<<"$asset")
-			name=$(jq -r .name <<<"$asset")
-			file="${dir}/${name}"
-			gh_dl "$file" "$url" >&2 || return 1
-			echo "$tag: $(cut -d/ -f1 <<<"$src")/${name}  " >>"${cl_dir}/changelog.md"
+			if [ "$gl" = true ]; then
+				url=$(jq -r .direct_asset_url <<<"$asset")
+				name=${url##*/}
+				file="${dir}/${name}"
+				req "$url" "$file" >&2 || return 1
+			else
+				url=$(jq -r .url <<<"$asset")
+				name=$(jq -r .name <<<"$asset")
+				file="${dir}/${name}"
+				gh_dl "$file" "$url" >&2 || return 1
+			fi
+			echo "$tag: $(src_owner "$src")/${name}  " >>"${cl_dir}/changelog.md"
 		else
 			grab_cl=false
 			name=$(basename "$file")
@@ -141,7 +181,13 @@ get_prebuilts() {
 		fi
 
 		if [ "$tag" = "Patches" ]; then
-			if [ "$grab_cl" = true ]; then echo -e "[Changelog](https://github.com/${src}/releases/tag/${tag_name})\n" >>"${cl_dir}/changelog.md"; fi
+			if [ "$grab_cl" = true ]; then
+				if [ "$gl" = true ]; then
+					echo -e "[Changelog](https://gitlab.com/$(gl_proj "$src")/-/releases/${tag_name})\n" >>"${cl_dir}/changelog.md"
+				else
+					echo -e "[Changelog](https://github.com/${src}/releases/tag/${tag_name})\n" >>"${cl_dir}/changelog.md"
+				fi
+			fi
 			if [ "$REMOVE_RV_INTEGRATIONS_CHECKS" = true ]; then
 				local extensions_ext
 				extensions_ext=$(unzip -l "${file}" "extensions/shared.*" | grep -o "shared\..*") extensions_ext="${extensions_ext#*.}"
@@ -191,19 +237,45 @@ config_update() {
 			if [ "${sources["$PATCHES_SRC/$PATCHES_VER"]}" = 1 ]; then upped+=("$table_name"); fi
 		else
 			sources["$PATCHES_SRC/$PATCHES_VER"]=0
-			local rv_rel="https://api.github.com/repos/${PATCHES_SRC}/releases"
-			if [ "$PATCHES_VER" = "dev" ]; then
-				last_patches=$(gh_req "$rv_rel" - | jq -e -r '.[0]') || continue
-			elif [ "$PATCHES_VER" = "latest" ]; then
-				last_patches=$(gh_req "$rv_rel/latest" -) || continue
+			local rv_rel
+			if is_gl_src "$PATCHES_SRC"; then
+				local proj
+				proj=$(gl_proj "$PATCHES_SRC")
+				rv_rel="https://gitlab.com/api/v4/projects/${proj//\//%2F}/releases"
 			else
-				last_patches=$(gh_req "$rv_rel/tags/${PATCHES_VER}" -) || continue
+				rv_rel="https://api.github.com/repos/${PATCHES_SRC}/releases"
 			fi
-			if ! last_patches=$(jq -e -r '.assets[] | select(.name | (endswith("asc") or endswith("json")) | not) | .name' <<<"$last_patches"); then
-				abort "config_update error: '$last_patches'"
+			if [ "$PATCHES_VER" = "dev" ]; then
+				if is_gl_src "$PATCHES_SRC"; then
+					last_patches=$(req "${rv_rel}?per_page=100" - | jq -e -r '.[0]') || continue
+				else
+					last_patches=$(gh_req "$rv_rel" - | jq -e -r '.[0]') || continue
+				fi
+			elif [ "$PATCHES_VER" = "latest" ]; then
+				if is_gl_src "$PATCHES_SRC"; then
+					last_patches=$(req "${rv_rel}/permalink/latest" -) || continue
+				else
+					last_patches=$(gh_req "$rv_rel/latest" -) || continue
+				fi
+			else
+				if is_gl_src "$PATCHES_SRC"; then
+					last_patches=$(req "${rv_rel}/${PATCHES_VER}" -) || continue
+				else
+					last_patches=$(gh_req "$rv_rel/tags/${PATCHES_VER}" -) || continue
+				fi
+			fi
+			if is_gl_src "$PATCHES_SRC"; then
+				if ! last_patches=$(jq -e -r '.assets.links[] | select(.name | (endswith("asc") or endswith("json")) | not) | .direct_asset_url' <<<"$last_patches"); then
+					abort "config_update error: '$last_patches'"
+				fi
+				last_patches=${last_patches##*/}
+			else
+				if ! last_patches=$(jq -e -r '.assets[] | select(.name | (endswith("asc") or endswith("json")) | not) | .name' <<<"$last_patches"); then
+					abort "config_update error: '$last_patches'"
+				fi
 			fi
 			if [ "$last_patches" ]; then
-				if ! OP=$(grep "^Patches: ${PATCHES_SRC%%/*}/" build.md | grep -m1 "$last_patches"); then
+				if ! OP=$(grep "^Patches: $(src_owner "$PATCHES_SRC")/" build.md | grep -m1 "$last_patches"); then
 					sources["$PATCHES_SRC/$PATCHES_VER"]=1
 					prcfg=true
 					upped+=("$table_name")
